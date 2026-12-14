@@ -12,6 +12,7 @@
     PrivateData = @{
         PSData = @{
             Tags = @('ZIP', 'ZIP64', 'PowerShell')
+            ProjectUri = 'https://github.com/Ebola-Chan-bot/Resumable-Zip'
             ReleaseNotes = '首次提供文件和目录的标准 ZIP 压缩，支持本次运行期间源文件断开后的自动续压。'
         }
     }
