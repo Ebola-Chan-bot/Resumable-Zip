@@ -158,6 +158,40 @@ function Open-续压源文件 {
     }
 }
 
+function New-续压哈希器 {
+    param([string]$算法)
+
+    switch ($算法) {
+        'MD5' { return [System.Security.Cryptography.MD5]::Create() }
+        'SHA1' { return [System.Security.Cryptography.SHA1]::Create() }
+        'SHA256' { return [System.Security.Cryptography.SHA256]::Create() }
+        'SHA384' { return [System.Security.Cryptography.SHA384]::Create() }
+        'SHA512' { return [System.Security.Cryptography.SHA512]::Create() }
+        default { throw "不支持哈希算法：$算法。支持：MD5、SHA1、SHA256、SHA384、SHA512。" }
+    }
+}
+
+function Move-续压输出文件 {
+    param(
+        [string]$源路径,
+        [string]$目标路径
+    )
+
+    if ([System.IO.File]::Exists($目标路径)) {
+        [System.IO.File]::Replace($源路径, $目标路径, $null)
+        return
+    }
+    try {
+        [System.IO.File]::Move($源路径, $目标路径)
+    }
+    catch [System.IO.IOException] {
+        if (-not [System.IO.File]::Exists($目标路径)) {
+            throw
+        }
+        [System.IO.File]::Replace($源路径, $目标路径, $null)
+    }
+}
+
 function Compress-可续传ZIP {
     <#
     .SYNOPSIS
@@ -173,6 +207,8 @@ function Compress-可续传ZIP {
     最优、快速或不压缩。默认不压缩。
     .PARAMETER 缓冲区MB
     顺序读写的缓冲区大小，默认 4 MiB，不会将整个源文件读入内存。
+    .PARAMETER 哈希算法
+    为最终 ZIP 输出哈希文件，默认使用 MD5。支持 MD5、SHA1、SHA256、SHA384 和 SHA512；指定为空字符串时不输出哈希文件。哈希文件与 ZIP 位于同一目录，名称为目标 ZIP 加算法小写后缀。
     .EXAMPLE
     Compress-可续传ZIP -路径 'E:\资料\超大文件.bin' -目标ZIP 'D:\备份\超大文件.zip'
     .EXAMPLE
@@ -192,7 +228,9 @@ function Compress-可续传ZIP {
         [string]$压缩级别 = '不压缩',
 
         [ValidateRange(1, 64)]
-        [int]$缓冲区MB = 4
+        [int]$缓冲区MB = 4,
+
+        [string]$哈希算法 = 'MD5'
     )
 
     Add-Type -AssemblyName System.IO.Compression -ErrorAction Stop
@@ -202,6 +240,17 @@ function Compress-可续传ZIP {
     }
     if (-not [System.IO.Directory]::Exists([System.IO.Path]::GetDirectoryName($目标路径))) {
         throw "目标 ZIP 的父目录不存在：$目标路径"
+    }
+    $哈希算法名称 = $null
+    if (-not [string]::IsNullOrWhiteSpace($哈希算法)) {
+        $哈希算法名称 = $哈希算法.Trim().ToUpperInvariant().Replace('-', '')
+    }
+    $哈希路径 = $null
+    if ($null -ne $哈希算法名称) {
+        $哈希路径 = $目标路径 + '.' + $哈希算法名称.ToLowerInvariant()
+        if ([System.IO.File]::Exists($哈希路径) -or [System.IO.Directory]::Exists($哈希路径)) {
+            throw "哈希文件路径已经存在，不会覆盖：$哈希路径"
+        }
     }
     $源路径 = @($路径 | ForEach-Object { Convert-续压文件系统路径 $_ })
     Write-Progress -Id 0 -Activity '正在生成 ZIP' -Status '正在收集源文件清单'
@@ -222,19 +271,30 @@ function Compress-可续传ZIP {
         $级别 = [System.IO.Compression.CompressionLevel]::NoCompression
     }
 
+    $哈希器 = $null
+    if ($null -ne $哈希算法名称) {
+        $哈希器 = New-续压哈希器 -算法 $哈希算法名称
+    }
     $临时路径 = $目标路径 + '.压缩中.' + [guid]::NewGuid().ToString('N')
     $输出流 = $null
+    $哈希流 = $null
     $归档 = $null
     $源流 = $null
     $条目流 = $null
     $已提交字节 = [long]0
     $完成 = $false
+    $哈希值 = $null
     $缓冲区 = [byte[]]::new($缓冲区MB * 1MB)
     $进度计时器 = [System.Diagnostics.Stopwatch]::StartNew()
     $总计时器 = [System.Diagnostics.Stopwatch]::StartNew()
     try {
         $输出流 = [System.IO.FileStream]::new($临时路径, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::Read, 1MB, [System.IO.FileOptions]::SequentialScan)
-        $归档 = [System.IO.Compression.ZipArchive]::new($输出流, [System.IO.Compression.ZipArchiveMode]::Create, $true, [System.Text.Encoding]::UTF8)
+        $归档写入流 = $输出流
+        if ($null -ne $哈希器) {
+            $哈希流 = [System.Security.Cryptography.CryptoStream]::new($输出流, $哈希器, [System.Security.Cryptography.CryptoStreamMode]::Write, $true)
+            $归档写入流 = $哈希流
+        }
+        $归档 = [System.IO.Compression.ZipArchive]::new($归档写入流, [System.IO.Compression.ZipArchiveMode]::Create, $true, [System.Text.Encoding]::UTF8)
         foreach ($清单项 in $清单) {
             $条目 = $归档.CreateEntry($清单项.名称, $级别)
             $时间 = $清单项.修改时间.ToLocalTime()
@@ -302,14 +362,26 @@ function Compress-可续传ZIP {
         }
         $归档.Dispose()
         $归档 = $null
+        if ($null -ne $哈希流) {
+            $哈希流.FlushFinalBlock()
+            $哈希值 = [System.BitConverter]::ToString($哈希器.Hash).Replace('-', '').ToLowerInvariant()
+            $哈希流.Dispose()
+            $哈希流 = $null
+        }
         $输出流.Flush($true)
         $ZIP字节数 = $输出流.Length
         $输出流.Dispose()
         $输出流 = $null
-        [System.IO.File]::Move($临时路径, $目标路径)
+        Move-续压输出文件 -源路径 $临时路径 -目标路径 $目标路径
+        if ($null -ne $哈希路径) {
+            [System.IO.File]::WriteAllText($哈希路径, $哈希值 + [System.Environment]::NewLine, [System.Text.Encoding]::ASCII)
+        }
         $完成 = $true
         [pscustomobject]@{
             目标ZIP = $目标路径
+            哈希算法 = $哈希算法名称
+            哈希文件 = $哈希路径
+            哈希值 = $哈希值
             文件数量 = $文件数量
             原始字节数 = $总字节数
             ZIP字节数 = $ZIP字节数
@@ -317,7 +389,7 @@ function Compress-可续传ZIP {
         }
     }
     finally {
-        foreach ($待释放 in @($源流, $条目流, $归档, $输出流)) {
+        foreach ($待释放 in @($源流, $条目流, $归档, $哈希流, $哈希器, $输出流)) {
             if ($null -ne $待释放) {
                 try { $待释放.Dispose() } catch { Write-Verbose $_.Exception.Message }
             }
